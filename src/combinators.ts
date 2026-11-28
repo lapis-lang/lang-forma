@@ -13,7 +13,6 @@
 import {
   AltExp,
   ChainExp,
-  DelayedExp,
   EmptyExp,
   EpsilonExp,
   type Exp,
@@ -21,7 +20,7 @@ import {
   SeqExp,
   TokExp,
 } from "./zipper.ts";
-import { Parser } from "./Parser.ts";
+import { Parser, repeatExp } from "./Parser.ts";
 import type { Diagnostic } from "./Grammar.ts";
 
 /* ─── Terminals ──────────────────────────────────────────────────────── */
@@ -207,18 +206,7 @@ export function sepByPlus<T>(p: Parser<T>, sep: Parser<unknown>): Parser<T[]> {
  * alias for grammars that prefer the regex-style vocabulary.
  */
 export function star<T>(p: Parser<T>): Parser<T[]> {
-  const inner = p._exp;
-  const repExp: DelayedExp<T[]> = new DelayedExp<T[]>(() =>
-    new AltExp([
-      new EpsilonExp<T[]>([]),
-      new SeqExp(
-        "_rep",
-        [inner, repExp],
-        ([h, t]) => [h as T, ...(t as T[])],
-      ),
-    ])
-  );
-  return new Parser<T[]>(repExp);
+  return new Parser<T[]>(repeatExp<T>(p._exp));
 }
 
 /** Wrap `p` between `open` and `close`, returning only `p`'s result. */

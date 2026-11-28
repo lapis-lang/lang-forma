@@ -1,5 +1,5 @@
 /**
- * Tests for PBI #38 — Native Metatheory & Proof Verification Engine.
+ * Tests for the native metatheory and proof verification engine.
  *
  * Covers:
  * - Phase 0: Dynamic-semantics step-rule annotations on STLCEval.

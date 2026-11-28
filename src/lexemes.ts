@@ -4,22 +4,13 @@
  */
 
 import { pred, seq } from "./combinators.ts";
-import { AltExp, DelayedExp, EpsilonExp, SeqExp } from "./zipper.ts";
-import { Parser } from "./Parser.ts";
+import { type Parser, repeatString } from "./Parser.ts";
 
 /* ─── Whitespace ─────────────────────────────────────────────────────── */
 
 /** Zero-or-more whitespace (space, tab, newline, CR). */
 export function ws(): Parser<string> {
-  const wc = wsChar();
-  const repExp: DelayedExp<string> = new DelayedExp<string>(() =>
-    new AltExp([
-      new SeqExp("_ws", [wc._exp, repExp], ([c, cs]) =>
-        (c as string) + (cs as string)),
-      new EpsilonExp(""),
-    ])
-  );
-  return new Parser<string>(repExp);
+  return repeatString(wsChar()._exp);
 }
 
 /** One-or-more whitespace. */
@@ -45,14 +36,7 @@ export function digit(): Parser<string> {
 /** One or more decimal digits, joined into a string. */
 export function digits(): Parser<string> {
   const d = digit();
-  const repExp: DelayedExp<string> = new DelayedExp<string>(() =>
-    new AltExp([
-      new SeqExp("_digits", [d._exp, repExp], ([h, t]) =>
-        (h as string) + (t as string)),
-      d._exp,
-    ])
-  );
-  return new Parser<string>(repExp);
+  return seq(d, repeatString(d._exp)).map(([h, t]) => h + t);
 }
 
 /* ─── Identifiers ────────────────────────────────────────────────────── */
@@ -76,14 +60,7 @@ export function identRest(
     (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c === "_",
 ): Parser<string> {
   const ch = identChar(charPred);
-  const repExp: DelayedExp<string> = new DelayedExp<string>(() =>
-    new AltExp([
-      new SeqExp("_idrest", [ch._exp, repExp], ([c, cs]) =>
-        (c as string) + (cs as string)),
-      new EpsilonExp(""),
-    ])
-  );
-  return new Parser<string>(repExp);
+  return repeatString(ch._exp);
 }
 
 /** A single identifier character (rest position). */

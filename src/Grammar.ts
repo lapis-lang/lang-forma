@@ -1,4 +1,4 @@
-import { type Checkpoint, Parser } from "./Parser.ts";
+import { type Checkpoint, Parser, repeatString } from "./Parser.ts";
 import { DelayedExp, type Span, type Tok, ZipperDriver } from "./zipper.ts";
 import { buildDerivationTrees, type DerivationTree } from "./derivation.ts";
 import { treeKey } from "./util/tree_key.ts";
@@ -21,13 +21,7 @@ import {
 } from "./generate.ts";
 import { GrammarGenerator, type ValueGenerator } from "./property.ts";
 import { unparse as defaultUnparse } from "./unparse.ts";
-import {
-  epsilon as epsilonFn,
-  or as orFn,
-  pred as predFn,
-  seq as seqFn,
-  sseq as sseqFn,
-} from "./combinators.ts";
+import { pred as predFn, sseq as sseqFn } from "./combinators.ts";
 
 /** A shape interface maps production names to their parse-tree types. */
 export type GrammarShape = Record<string, unknown>;
@@ -175,15 +169,9 @@ export abstract class Grammar<S extends GrammarShape = GrammarShape> {
 
   /** The whitespace production used by {@link sseq}. Override to customise. */
   protected get ws(): Parser<string> {
-    return orFn(
-      seqFn(
-        predFn(
-          (c) => c === " " || c === "\t" || c === "\n" || c === "\r",
-          "<ws>",
-        ),
-        this.ws,
-      ).map(([c, cs]) => c + cs),
-      epsilonFn(""),
+    return repeatString(
+      predFn((c) => c === " " || c === "\t" || c === "\n" || c === "\r", "<ws>")
+        ._exp,
     );
   }
 

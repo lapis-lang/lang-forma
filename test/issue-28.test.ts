@@ -1,39 +1,37 @@
 /**
- * Regression test for issue #28: parameterised `@rule` memoisation re-entry
- * produces duplicate results.
+ * Parameterised `@rule` memoisation must not produce duplicate results.
  *
  * When a `@rule` getter (e.g. `ws`) is called at the same position from
  * different call sites within a sequence, the shared `DelayedExp`'s forced
- * body accumulates parents across call sites. `completeAt` then broadcasts
- * each value to ALL parents, so the same value reaches `topValues` multiple
- * times — producing duplicate parse results (2ⁿ for n levels of nesting).
+ * body would otherwise accumulate parents across call sites. `completeAt`
+ * then broadcasts each value to ALL parents, so the same value reaches
+ * `topValues` multiple times — producing duplicate parse results (2ⁿ for n
+ * levels of nesting).
  *
  * The duplicate is only visible when the semantic value is an object (`Set`
  * deduplicates primitives by structural equality but not objects by
  * reference).
  *
- * Root cause: `DelayedExp.descend` delegated to `this.force().goDown(…)`,
- * so the forced body's `Mem` was shared across all `DelayedExp` instances.
- * When two call sites descended the same body at the same position, the
- * body's `goDown` re-entry re-flowed values to both — producing duplicates.
+ * The engine guards this in two places:
  *
- * Fix (v4.0.1): `DelayedExp.descend` now calls `this.force().descend(driver, m)`
- * directly, bypassing the body's `goDown` memo. Each `DelayedExp` descent
- * is independent. Left-recursion growth is preserved because it operates on
- * the `DelayedExp`'s own `goDown` re-entry, not the body's.
+ * 1. `DelayedExp.descend` calls `this.force().descend(driver, m)` directly,
+ *    bypassing the body's `goDown` memo, so each `DelayedExp` descent is
+ *    independent. Delegating to `this.force().goDown(…)` instead would share
+ *    the forced body's `Mem` across all `DelayedExp` instances, and two call
+ *    sites descending the same body at the same position would each receive
+ *    the re-flowed values. Left-recursion growth is unaffected: it operates
+ *    on the `DelayedExp`'s own `goDown` re-entry, not the body's.
  *
- * Base case (v4.0.2, issue #30): the v4.0.1 fix left a residual duplicate
- * when a `@rule` getter was re-entered at the *same* position from two call
- * sites (e.g. `ws` before and after `(`). The `DelayedExp`'s own `goDown`
- * re-entry re-flowed the already-completed value to the new parent, and that
- * re-flow is required for left-recursion growth so it cannot be removed.
- * For multi-argument variant construction via `sepBy` this constant factor
- * compounded to 2ⁿ across nesting levels. The v4.0.2 fix threads a
- * *derivation path* (the sequence of `AltExp` branch choices from the root)
- * through the engine: values re-flowed within ONE derivation share a path
- * and are collapsed at the top, while values from genuinely different
- * `AltExp` branches (real ambiguity) keep distinct paths and are preserved.
- * The base case now yields a single result.
+ * 2. A `@rule` getter re-entered at the *same* position from two call sites
+ *    (e.g. `ws` before and after `(`) still re-flows an already-completed
+ *    value to the new parent, and that re-flow is required for left-recursion
+ *    growth so it cannot be removed. For multi-argument variant construction
+ *    via `sepBy` the resulting constant factor compounds to 2ⁿ across nesting
+ *    levels. The engine therefore threads a *derivation path* (the sequence
+ *    of `AltExp` branch choices from the root): values re-flowed within ONE
+ *    derivation share a path and are collapsed at the top, while values from
+ *    genuinely different `AltExp` branches (real ambiguity) keep distinct
+ *    paths and are preserved. The base case yields a single result.
  */
 
 import { assertEquals } from "@std/assert";
@@ -182,7 +180,7 @@ class LeftRecGrammar extends Grammar<{ r: unknown }> {
 
 /* ── Tests ──────────────────────────────────────────────────────────── */
 
-Deno.test("Variant grammar — nested construction does not duplicate (#28)", async (t) => {
+Deno.test("Variant grammar — nested construction does not duplicate", async (t) => {
   const g = new VariantGrammar();
 
   await t.step("2 levels: F(G(x))", () => {
@@ -199,7 +197,7 @@ Deno.test("Variant grammar — nested construction does not duplicate (#28)", as
   });
 });
 
-Deno.test("Variant grammar — basic parses are correct (#28)", async (t) => {
+Deno.test("Variant grammar — basic parses are correct", async (t) => {
   const g = new VariantGrammar();
 
   await t.step("variable: x", () => {
@@ -219,16 +217,16 @@ Deno.test("Variant grammar — basic parses are correct (#28)", async (t) => {
   });
 });
 
-Deno.test("Variant grammar — base case resolved (#30)", async (t) => {
+Deno.test("Variant grammar — base case resolved", async (t) => {
   const g = new VariantGrammar();
 
   // The base case (a `@rule` getter re-entered at the SAME position from two
-  // call sites, e.g. `ws` before and after `(`) previously produced a
-  // cosmetic duplicate (size 2). The v4.0.2 derivation-path dedup (issue #30)
-  // collapses it: both results share a derivation path (the re-flow is within
-  // one derivation) so the top-level forest keeps a single result. Genuine
-  // ambiguity (distinct `AltExp` branches) is unaffected — see the ambiguity
-  // tests in `parser-algebra.test.ts`.
+  // call sites, e.g. `ws` before and after `(`) would otherwise produce a
+  // cosmetic duplicate (size 2). The derivation-path dedup collapses it: both
+  // results share a derivation path (the re-flow is within one derivation) so
+  // the top-level forest keeps a single result. Genuine ambiguity (distinct
+  // `AltExp` branches) is unaffected — see the ambiguity tests in
+  // `parser-algebra.test.ts`.
   await t.step("single-level: E() → 1 result", () => {
     const result = g.parse("E()");
     assertEquals(result.size, 1);
@@ -241,7 +239,7 @@ Deno.test("Variant grammar — base case resolved (#30)", async (t) => {
   });
 });
 
-Deno.test("Left-recursion still works after fix (#28)", async (t) => {
+Deno.test("Left-recursion works with the independent DelayedExp descent", async (t) => {
   const g = new LeftRecGrammar();
 
   await t.step("single atom: x", () => {

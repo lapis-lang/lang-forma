@@ -1,5 +1,5 @@
 /**
- * Tests for PBI #35 — L-System Program Generation & Reverse Grammar Unparsing.
+ * Tests for L-System program generation and reverse grammar unparsing.
  *
  * Covers:
  * - Phase 0: First-class InferenceRule model (`collectRules`, `Grammar.rules`).
@@ -523,7 +523,7 @@ Deno.test("Phase 4 — InferenceRule model supports type-directed generation ske
   // A type-directed generator would use this to know that T-Abs can produce
   // a function type — so when asked to generate a term of type σ → τ, it
   // would select T-Abs as a candidate rule. This is the foundation for
-  // #38's metatheory verification.
+  // metatheory verification.
 });
 
 /* ── Helpers ────────────────────────────────────────────────────────── */

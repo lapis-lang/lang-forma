@@ -29,6 +29,92 @@ export type Span = { readonly start: number; readonly end: number };
 
 const T_EOF: Tok = { tag: "\u0000<EOF>", sym: "<EOF>", offset: -1 };
 
+/* ─── Derivation identity ────────────────────────────────────────────── */
+
+/**
+ * Interned derivation identity.
+ *
+ * A derivation is the path of `AltExp` branch choices taken from the root to a
+ * value. Values that share a derivation are cosmetic duplicates (a `@rule`
+ * getter re-flowed to a second call site) and collapse at the top; values with
+ * distinct derivations are genuine ambiguity and are kept.
+ *
+ * A derivation is a persistent parent-pointer chain, interned per parent:
+ * extending by a branch is O(1), identity is pointer equality (so equal
+ * derivations are the *same object*), and re-basing onto an unchanged base is
+ * a no-op. Encoding a derivation as an absolute branch-index string instead
+ * would cost O(depth) bytes per value and O(depth) work per re-flow, which is
+ * quadratic in a repetition.
+ *
+ * Interning is scoped to the chain itself (each node owns its children map), so
+ * one root per `ZipperDriver` releases every path with the parse.
+ *
+ * @internal
+ */
+export class DerivPath {
+  private _children: Map<number, DerivPath> | undefined;
+
+  private constructor(
+    readonly parent: DerivPath | null,
+    readonly branch: number,
+    readonly depth: number,
+  ) {}
+
+  /** Fresh root derivation (one per driver). */
+  static root(): DerivPath {
+    return new DerivPath(null, -1, 0);
+  }
+
+  /** Extend this derivation by one `AltExp` branch index, interned. */
+  child(branch: number): DerivPath {
+    let kids = this._children;
+    if (!kids) {
+      kids = new Map<number, DerivPath>();
+      this._children = kids;
+    }
+    let hit = kids.get(branch);
+    if (!hit) {
+      hit = new DerivPath(this, branch, this.depth + 1);
+      kids.set(branch, hit);
+    }
+    return hit;
+  }
+
+  /**
+   * Re-base `abs` (an absolute derivation built below `base`) onto `newBase`.
+   *
+   * Identical to stripping `base`'s prefix from `abs` and prepending
+   * `newBase` — the operation the string representation did by concatenation.
+   * When `base === newBase` (the common case: a memo reached from the same
+   * derivation it was created under) the stored identity is returned as-is, so
+   * the common path allocates nothing. When `abs` is not below `base`, `abs` is
+   * already absolute under a different root and is returned unchanged.
+   */
+  static rebase(
+    base: DerivPath,
+    abs: DerivPath,
+    newBase: DerivPath,
+  ): DerivPath {
+    if (base === newBase) return abs;
+    let node: DerivPath | null = abs;
+    while (node !== null && node.depth > base.depth && node !== base) {
+      node = node.parent;
+    }
+    if (node !== base) return abs; // not below `base` — nothing to re-base
+    // Re-extend from `newBase` with the branches between `base` and `abs`.
+    const branches: number[] = [];
+    for (let n: DerivPath | null = abs; n !== null && n.depth > base.depth;) {
+      branches.push(n.branch);
+      n = n.parent;
+    }
+    let out = newBase;
+    for (let i = branches.length - 1; i >= 0; i--) {
+      out = out.child(branches[i]!);
+    }
+    return out;
+  }
+}
+
 /* ─── Mem ────────────────────────────────────────────────────────────── */
 
 /** Per-(node, position) memo. Mutable — threads parent contexts and accumulated values. `endPos === P_BOTTOM` means not yet completed. */
@@ -36,27 +122,30 @@ export class Mem {
   endPos: Pos = P_BOTTOM;
   values: unknown[] = [];
   /**
-   * Derivation path (issue #30) for each value in {@link values}, parallel
-   * to it. A derivation path is a string of `AltExp` branch indices chosen
-   * from the root (e.g. `"0.1"`); it identifies a single derivation through
-   * the grammar. Values that share a path were produced by the SAME
-   * derivation (e.g. a `@rule` getter re-flowed to a second call site) and
-   * are cosmetic duplicates to be collapsed; values with distinct paths
-   * came from genuinely different `AltExp` branches (real ambiguity) and
-   * are kept. Set on the `Mem` in `goDown` (the base path inherited from
-   * the parent `Cxt`); extended per-branch in `AltExp.descend`; stored per
-   * completion in `completeAt`; re-flowed with the stored path.
+   * Derivation identity for each value in {@link values}, parallel to it.
+   * Values sharing a path were produced by the SAME derivation and are
+   * cosmetic duplicates to be collapsed; values with distinct paths came from
+   * genuinely different `AltExp` branches (real ambiguity) and are kept. Set on
+   * the `Mem` in `goDown` (the base path inherited from the parent `Cxt`);
+   * extended per-branch in `AltExp.descend`; stored per completion in
+   * {@link ZipperDriver.completeAt}; re-flowed with the stored path.
    */
-  valuePaths: string[] = [];
+  valuePaths: DerivPath[] = [];
   /**
-   * Base derivation path inherited from the parent `Cxt` at `goDown` time.
+   * Base derivation inherited from the parent `Cxt` at `goDown` time.
    * `AltExp.descend` extends this per branch; other `descend` impls pass it
    * through unchanged to child `Cxt`s.
    */
-  derivPath = "";
+  derivPath: DerivPath;
   /** The `Exp` that owns this memo (set in `goDown`). Used by the derivation sink to look up the production label. */
   exp: Exp | undefined = undefined;
-  constructor(readonly startPos: Pos, readonly parents: Cxt[]) {}
+  constructor(
+    readonly startPos: Pos,
+    readonly parents: Cxt[],
+    derivPath: DerivPath,
+  ) {
+    this.derivPath = derivPath;
+  }
 }
 
 /* ─── Exp hierarchy ──────────────────────────────────────────────────── */
@@ -77,46 +166,42 @@ export abstract class Exp {
    * the existing memo for this node at the current position if already
    * visited, else creates a fresh memo.
    *
-   * **Per-driver memo isolation (issue #32):** memo storage lives on the
-   * `ZipperDriver` (`driver.memos`), not on the shared grammar `Exp` node.
-   * Each driver has its own memo namespace, so a nested parse via
-   * `_forward`/`parseSegment` (a fresh driver) cannot corrupt the outer
-   * parse's in-flight memos — there is no shared mutable `Mem` to leak.
-   * This replaces the prior `Exp.m` field + stale-position reconciliation:
-   * cross-driver memo corruption (#28/#30/#32) is eliminated structurally.
+   * Memo storage lives on the `ZipperDriver` (`driver.memos`), not on the
+   * shared grammar `Exp` node. Each driver has its own memo namespace, so a
+   * nested parse via `_forward`/`parseSegment` (a fresh driver) cannot corrupt
+   * the outer parse's in-flight memos — there is no shared mutable `Mem` to
+   * leak, and no stale-position reconciliation is needed.
    */
   goDown(driver: ZipperDriver, parent: Cxt): void {
     const m0 = driver.memos.get(this);
     if (m0 && m0.startPos === driver.pos) {
       m0.parents.push(parent);
       // Re-flow all values that have already been produced at this position.
-      // Each stored value carries an ABSOLUTE derivation path (root → value),
-      // built from m0.derivPath (the base at first descent) + the branch
-      // choices within m0's subtree. When re-flowing to a NEW parent that
-      // reached this same Mem via a different derivation path (e.g. the second
+      // Each stored value carries an ABSOLUTE derivation identity (root →
+      // value), built from m0.derivPath (the base at first descent) + the
+      // branch choices within m0's subtree. When re-flowing to a NEW parent
+      // that reached this same Mem via a different derivation (e.g. the second
       // `or(a,a)` in `seq(or(a,a), or(a,a))` reached from the first or's
       // branch 0 vs branch 1), re-base the stored path onto the new parent's
-      // path: strip m0's original base prefix, prepend the new parent's
-      // path. This preserves distinct derivation paths across shared Mem
-      // re-entry (genuine ambiguity) while still collapsing duplicates that
-      // share a path (a @rule getter re-flowed within ONE derivation, #30):
-      // there the new parent's path equals m0's base, so re-basing is a no-op
-      // and the re-flowed value keeps the same path as the original.
+      // path. This preserves distinct derivations across shared Mem re-entry
+      // (genuine ambiguity) while still collapsing duplicates that share a
+      // derivation (a @rule getter re-flowed within ONE derivation):
+      // there the new parent's path equals m0's base, so re-basing returns the
+      // stored identity unchanged and allocates nothing.
       if (m0.endPos === driver.pos) {
-        const base = m0.derivPath;
-        const baseLen = base.length;
-        const newBase = parent.derivPath;
         for (let i = 0; i < m0.values.length; i++) {
           const absPath = m0.valuePaths[i]!;
-          const relExt = baseLen === 0 ? absPath : absPath.slice(baseLen);
-          parent.goUp(driver, m0.values[i]!, newBase + relExt);
+          parent.goUp(
+            driver,
+            m0.values[i]!,
+            DerivPath.rebase(m0.derivPath, absPath, parent.derivPath),
+          );
         }
       }
     } else {
       // Fresh descent (no prior memo at this position for this driver).
-      const m = new Mem(driver.pos, [parent]);
+      const m = new Mem(driver.pos, [parent], parent.derivPath);
       m.exp = this;
-      m.derivPath = parent.derivPath;
       driver.memos.set(this, m);
       this.descend(driver, m);
     }
@@ -180,8 +265,7 @@ export class SeqExp extends Exp {
       driver.completeAt(m, this.fn([]), m.derivPath);
     } else {
       const [head, ...rest] = this.children;
-      const m2 = new Mem(m.startPos, [new AltCxt(m, m.derivPath)]);
-      m2.derivPath = m.derivPath;
+      const m2 = new Mem(m.startPos, [new AltCxt(m, m.derivPath)], m.derivPath);
       head!.goDown(driver, new SeqCxt(m2, this.fn, [], rest, m.derivPath));
     }
   }
@@ -195,13 +279,10 @@ export class AltExp extends Exp {
   descend(driver: ZipperDriver, m: Mem): void {
     // Each branch is a distinct derivation: extend the base path with the
     // branch index so values from different alternatives carry different
-    // derivation paths (preserving genuine ambiguity at the top, issue #30).
+    // derivation identities (preserving genuine ambiguity at the top).
     const base = m.derivPath;
     for (let i = 0; i < this.children.length; i++) {
-      this.children[i]!.goDown(
-        driver,
-        new AltCxt(m, base === "" ? String(i) : `${base}.${i}`),
-      );
+      this.children[i]!.goDown(driver, new AltCxt(m, base.child(i)));
     }
   }
 }
@@ -257,11 +338,11 @@ export class DelayedExp<T = unknown> extends Exp {
     // Descend the forced body directly under this DelayedExp's own Mem,
     // bypassing the body's goDown memo. This prevents the shared forced
     // body's Mem from accumulating parents across different DelayedExp
-    // instances (issue #28): when a @rule getter (e.g., ws) is called at
-    // the same position from different call sites, each call site's
-    // DelayedExp descends the body independently — the body's goDown
-    // re-entry would otherwise re-flow values to the new DelayedExp's Mem,
-    // producing duplicate parse results.
+    // instances: when a @rule getter (e.g., ws) is called at the same
+    // position from different call sites, each call site's DelayedExp
+    // descends the body independently — the body's goDown re-entry would
+    // otherwise re-flow values to the new DelayedExp's Mem, producing
+    // duplicate parse results.
     //
     // Left-recursion growth is preserved: when the body references the
     // SAME DelayedExp (via the @rule cache or cyclic many()), that
@@ -269,16 +350,14 @@ export class DelayedExp<T = unknown> extends Exp {
     // (re-flowing seed values). The body's goDown memo is not needed for
     // growth — it operates at the DelayedExp level.
     //
-    // Residual base-case duplicate (issue #30): the v4.0.1 fix above left a
-    // duplicate when the SAME DelayedExp (e.g. a `ws` @rule getter) was
-    // re-entered at the same position from multiple call sites — its own
-    // goDown re-flow re-delivered an already-completed value to a new
-    // parent. That re-flow is required for left-recursion growth, so it is
-    // NOT removed here; instead the engine now threads a derivation path
-    // (see `Mem.derivPath`/`valuePaths` and `TopCxt`) and the top-level
-    // forest dedups by path: values re-flowed within one derivation share a
-    // path and collapse, while values from genuinely different AltExp
-    // branches (real ambiguity) keep distinct paths and are preserved.
+    // Re-entry from multiple call sites can still re-deliver an
+    // already-completed value to a new parent. That re-flow is required for
+    // left-recursion growth, so it is handled at the top instead of being
+    // suppressed here: the engine threads a derivation path (see
+    // `Mem.derivPath`/`valuePaths` and `TopCxt`) and the top-level forest
+    // dedups by path — values re-flowed within one derivation share a path
+    // and collapse, while values from genuinely different AltExp branches
+    // (real ambiguity) keep distinct paths and are preserved.
     this.force().descend(driver, m);
   }
 }
@@ -311,30 +390,39 @@ export class ChainExp<A = unknown, B = unknown> extends Exp {
 /** Parent context — knows how to propagate a completed value upward. */
 export abstract class Cxt {
   /**
-   * Derivation path inherited from the parent (down-flow). Extended per
-   * branch in `AltExp.descend`; passed through unchanged by other `Cxt`s.
-   * The root `TopCxt` carries `""`.
+   * Derivation inherited from the parent (down-flow). Extended per branch in
+   * `AltExp.descend`; passed through unchanged by other `Cxt`s. The root
+   * `TopCxt` carries the driver's root derivation.
    */
-  abstract readonly derivPath: string;
+  abstract readonly derivPath: DerivPath;
   /**
-   * Propagate a completed `value` upward. `derivPath` is the derivation
-   * path the value was produced under (up-flow) — stored in `Mem.valuePaths`
-   * and re-flowed with the value, so duplicates from memo re-entry share a
-   * path and are collapsed at the top (issue #30).
+   * Propagate a completed `value` upward. `derivPath` is the derivation the
+   * value was produced under (up-flow) — stored in `Mem.valuePaths` and
+   * re-flowed with the value, so duplicates from memo re-entry share a
+   * derivation and are collapsed at the top.
    */
-  abstract goUp(driver: ZipperDriver, value: unknown, derivPath: string): void;
+  abstract goUp(
+    driver: ZipperDriver,
+    value: unknown,
+    derivPath: DerivPath,
+  ): void;
 }
 
 /** Outermost: completed values are recognised parses. */
 export class TopCxt extends Cxt {
-  readonly derivPath = "";
-  goUp(driver: ZipperDriver, value: unknown, derivPath: string): void {
-    // Dedup by derivation path (issue #30): values sharing a path came from
-    // the same derivation (e.g. a @rule getter re-flowed to a second call
-    // site) and are cosmetic duplicates — collapse them. Values with
-    // distinct paths came from genuinely different AltExp branches (real
-    // ambiguity) and are preserved. One derivation path yields one value, so
-    // path alone is a sound dedup key.
+  readonly derivPath: DerivPath;
+  constructor(derivPath: DerivPath) {
+    super();
+    this.derivPath = derivPath;
+  }
+  goUp(driver: ZipperDriver, value: unknown, derivPath: DerivPath): void {
+    // Dedup by derivation identity: values sharing a derivation came from the
+    // same path through the grammar (e.g. a @rule getter re-flowed to a second
+    // call site) and are cosmetic duplicates — collapse them. Values with
+    // distinct derivations came from genuinely different AltExp branches (real
+    // ambiguity) and are preserved. One derivation yields one value, so
+    // identity alone is a sound dedup key. Derivations are interned, so `Set`
+    // membership is pointer equality — O(1).
     if (driver.topPaths.has(derivPath)) return;
     driver.topPaths.add(derivPath);
     driver.topValues.push(value);
@@ -343,30 +431,30 @@ export class TopCxt extends Cxt {
 
 /** Inside an n-ary sequence: `revLeft` already done (reversed), `right` pending. */
 export class SeqCxt extends Cxt {
-  readonly derivPath: string;
+  readonly derivPath: DerivPath;
   constructor(
     readonly m: Mem,
     readonly fn: (vals: unknown[]) => unknown,
     readonly revLeftVals: readonly unknown[],
     readonly right: readonly Exp[],
-    derivPath: string,
+    derivPath: DerivPath,
   ) {
     super();
     this.derivPath = derivPath;
   }
 
-  goUp(driver: ZipperDriver, value: unknown, derivPath: string): void {
+  goUp(driver: ZipperDriver, value: unknown, derivPath: DerivPath): void {
     if (this.right.length === 0) {
       // All right-children consumed — compute semantic value. The incoming
       // derivPath carries the accumulated branch choices of all children.
       const vals = [...this.revLeftVals].reverse();
       vals.push(value);
-      driver.completeAt(this.m, this.fn(vals), derivPath);
+      driver.enqueue(this.m, this.fn(vals), derivPath);
     } else {
       // Move value to the left-done list, dive into the next right child.
       // Carry the accumulated derivPath forward so the next child's AltExp
       // branches extend it (preserving distinct paths across the sequence,
-      // e.g. seq(or(a,a), or(a,a)) → 4 distinct derivations, issue #30).
+      // e.g. seq(or(a,a), or(a,a)) → 4 distinct derivations).
       const [next, ...restRight] = this.right;
       next!.goDown(
         driver,
@@ -384,33 +472,33 @@ export class SeqCxt extends Cxt {
 
 /** Inside an alternation — passes values straight through to the parent mem. Used by `AltExp` and `DelayedExp`. */
 export class AltCxt extends Cxt {
-  readonly derivPath: string;
-  constructor(readonly m: Mem, derivPath: string) {
+  readonly derivPath: DerivPath;
+  constructor(readonly m: Mem, derivPath: DerivPath) {
     super();
     this.derivPath = derivPath;
   }
-  goUp(driver: ZipperDriver, value: unknown, derivPath: string): void {
+  goUp(driver: ZipperDriver, value: unknown, derivPath: DerivPath): void {
     // Forward the incoming accumulated path (which already includes this
     // branch's index, set as the child's base in goDown, plus any sub-branch
     // extensions below). `this.derivPath` is only the down-flow base for the
     // child; the up-flow path is the child's accumulated `derivPath`.
-    driver.completeAt(this.m, value, derivPath);
+    driver.enqueue(this.m, value, derivPath);
   }
 }
 
 /** L-attributed-bind context: receives `first`'s value, calls `fn` to build the second parser, then flows the pair `[firstVal, secondVal]` upward. */
 export class ChainCxt extends Cxt {
-  readonly derivPath: string;
+  readonly derivPath: DerivPath;
   constructor(
     readonly m: Mem,
     readonly fn: (a: unknown) => Exp,
-    derivPath: string,
+    derivPath: DerivPath,
   ) {
     super();
     this.derivPath = derivPath;
   }
 
-  goUp(driver: ZipperDriver, value: unknown, derivPath: string): void {
+  goUp(driver: ZipperDriver, value: unknown, derivPath: DerivPath): void {
     // Guard against non-Parser returns from chain callbacks.
     let second: Exp;
     try {
@@ -424,32 +512,32 @@ export class ChainCxt extends Cxt {
 
 /** Second half of `chain`: receives the second parser's value, emits the pair. */
 export class ChainSecondCxt extends Cxt {
-  readonly derivPath: string;
+  readonly derivPath: DerivPath;
   constructor(
     readonly m: Mem,
     readonly firstVal: unknown,
-    derivPath: string,
+    derivPath: DerivPath,
   ) {
     super();
     this.derivPath = derivPath;
   }
-  goUp(driver: ZipperDriver, value: unknown, derivPath: string): void {
-    driver.completeAt(this.m, [this.firstVal, value], derivPath);
+  goUp(driver: ZipperDriver, value: unknown, derivPath: DerivPath): void {
+    driver.enqueue(this.m, [this.firstVal, value], derivPath);
   }
 }
 
 /** Applies a semantic function to an incoming value, then flows upward. */
 export class RedCxt extends Cxt {
-  readonly derivPath: string;
+  readonly derivPath: DerivPath;
   constructor(
     readonly m: Mem,
     readonly fn: (a: unknown, span: Span) => unknown,
-    derivPath: string,
+    derivPath: DerivPath,
   ) {
     super();
     this.derivPath = derivPath;
   }
-  goUp(driver: ZipperDriver, value: unknown, derivPath: string): void {
+  goUp(driver: ZipperDriver, value: unknown, derivPath: DerivPath): void {
     const start = driver.posToOffset.get(this.m.startPos) ?? 0;
     const end = driver.posToOffset.get(driver.pos) ?? start;
     // Apply the semantic action to the completed value.
@@ -459,7 +547,7 @@ export class RedCxt extends Cxt {
     } catch {
       return;
     }
-    driver.completeAt(this.m, result, derivPath);
+    driver.enqueue(this.m, result, derivPath);
   }
 }
 
@@ -469,35 +557,49 @@ export class RedCxt extends Cxt {
 type WorklistEntry = {
   readonly mem: Mem;
   readonly value: unknown;
-  readonly derivPath: string;
+  readonly derivPath: DerivPath;
 };
 
 /**
  * Owns all per-parse mutable state. A fresh driver per `parse`/`recognize`
  * call makes the engine re-entrant. Memo storage lives here (in `memos`),
  * not on the shared grammar `Exp` nodes, so a nested parse via a fresh driver
- * cannot corrupt an outer parse's in-flight memos (issue #32).
+ * cannot corrupt an outer parse's in-flight memos.
  */
 export class ZipperDriver {
   /**
    * Per-driver memo namespace: maps each grammar `Exp` node to its `Mem` for
    * this parse. Keyed by `Exp` identity. Lives on the driver (not on `Exp`)
    * so each parse — including a nested `_forward`/`parseSegment` re-parse —
-   * has its own isolated memo space (issue #32). Reused across passes only
-   * by `reparseIncremental` (which reuses the same driver with `keepMemoMap`).
+   * has its own isolated memo space. Reused across passes only by
+   * `reparseIncremental` (which reuses the same driver with `keepMemoMap`).
    */
   readonly memos: Map<Exp, Mem> = new Map();
   /** Pending (Mem, value) pairs to propagate upward at the next position. */
   worklist: WorklistEntry[] = [];
+  /**
+   * Explicit queue of completions awaiting upward propagation. See
+   * {@link completeAt}: ascent is iterative so a long repetition does not
+   * consume native stack frames.
+   */
+  private upWork: WorklistEntry[] = [];
+  /** True while {@link completeAt} is draining {@link upWork}. */
+  private draining = false;
   /** Completed top-level parse values (the parse forest); reset each pass. */
   topValues: unknown[] = [];
   /**
-   * Derivation paths already collected at the top this step (issue #30).
-   * Reset alongside `topValues` each step; used by `TopCxt.goUp` to collapse
-   * cosmetic duplicates that share a derivation path (memo re-flow) while
-   * preserving genuine ambiguity (distinct paths).
+   * Root of the interned derivation tree for this parse. Every `DerivPath`
+   * handed around by this driver descends from it, so letting the driver go
+   * releases the whole chain.
    */
-  topPaths: Set<string> = new Set();
+  private readonly derivRoot: DerivPath = DerivPath.root();
+  /**
+   * Derivations already collected at the top this step.
+   * Reset alongside `topValues` each step; used by `TopCxt.goUp` to collapse
+   * cosmetic duplicates that share a derivation (memo re-flow) while
+   * preserving genuine ambiguity (distinct derivations).
+   */
+  topPaths: Set<DerivPath> = new Set();
   /** Current position sentinel; minted fresh per token step. */
   pos: Pos = freshPos();
   /** The token currently under the cursor, or `T_EOF` before/after the stream. */
@@ -551,15 +653,61 @@ export class ZipperDriver {
   }
 
   /**
-   * Mark `mem` complete with `value` at the current position; flow upward.
-   * Multiple completions at the same position (different parse trees) are
-   * all propagated — this enables full parse forests.
+   * Submit one completion for upward propagation.
    *
-   * In recognizeOnly mode, once a memo has been completed at the current
-   * position, additional (semantically distinct) values are suppressed to
-   * avoid exponential blowup on ambiguous grammars.
+   * Multiple completions at the same position (different parse trees) are all
+   * propagated — this enables full parse forests. In recognizeOnly mode, once a
+   * memo has been completed at the current position, additional (semantically
+   * distinct) values are suppressed to avoid exponential blowup on ambiguous
+   * grammars.
+   *
+   * Propagation upward is driven from an **explicit queue**, not native
+   * recursion. The paper splits descent (`down`) from ascent (`up`); keeping
+   * ascent iterative means a run of `n` repetitions — which nests `n` `SeqCxt`
+   * frames — does not also need `n` native frames on the way out, so long
+   * repetitions are bounded by heap, not by the call stack.
+   *
+   * **Ordering:** the queue is FIFO, so propagation is breadth-first within a
+   * step. This is an implementation detail, not a contract — `parse()` returns
+   * a `Set`, so callers must not depend on iteration order beyond it being
+   * stable for a given grammar and input.
    */
-  completeAt(mem: Mem, value: unknown, derivPath: string): void {
+  completeAt(mem: Mem, value: unknown, derivPath: DerivPath): void {
+    this.upWork.push({ mem, value, derivPath });
+    if (this.draining) return; // an outer frame will drain the queue
+    this.draining = true;
+    try {
+      for (let i = 0; i < this.upWork.length; i++) {
+        const next = this.upWork[i]!;
+        this._deliver(next.mem, next.value, next.derivPath);
+      }
+      this.upWork.length = 0;
+    } finally {
+      this.upWork.length = 0;
+      this.draining = false;
+    }
+  }
+
+  /**
+   * Queue a completed value for upward propagation. Used by `Cxt.goUp`
+   * implementations so a local computation can hand its result back to
+   * {@link completeAt}'s drain loop instead of recursing into it.
+   *
+   * @internal
+   */
+  enqueue(mem: Mem, value: unknown, derivPath: DerivPath): void {
+    this.upWork.push({ mem, value, derivPath });
+  }
+
+  /**
+   * Record one completion on `mem` and hand the value to every parent.
+   *
+   * A `Cxt` that cannot produce a value (a semantic action that throws, or a
+   * `chain` callback that does not yield an `Exp`) simply returns without
+   * enqueuing, so that item is dropped and the remaining queue keeps draining.
+   * Failures are therefore per-item, not parse-wide.
+   */
+  private _deliver(mem: Mem, value: unknown, derivPath: DerivPath): void {
     if (this.recognizeOnly && mem.endPos === this.pos) return; // already completed
     mem.endPos = this.pos;
     mem.values.push(value);
@@ -568,8 +716,9 @@ export class ZipperDriver {
     // Only Exp nodes with a `productionLabel` (set by @rule via
     // _ruleSlot/_paramRuleSlot) are recorded; combinators contribute
     // spans/children only. The sink is undefined on the default parse()
-    // path, so this is a no-op branch. A sequence number is assigned to
-    // each record to preserve completion order for hierarchy reconstruction.
+    // path, so this is a no-op branch. Children complete before parents
+    // (bottom-up), so a parent's recorded `seq` is always greater than its
+    // children's.
     const sink = this.derivationSink;
     if (
       sink !== undefined && mem.exp !== undefined &&
@@ -579,19 +728,20 @@ export class ZipperDriver {
       const end = this.posToOffset.get(this.pos) ?? start;
       sink({ label: mem.exp.productionLabel, span: { start, end }, value });
     }
-    // Broadcast to all parents, re-basing the value's derivation path onto
-    // each parent's own path. The stored `derivPath` is absolute (built from
-    // `mem.derivPath` + subtree branch choices); for a parent whose path
+    // Broadcast to all parents, re-basing the value's derivation onto each
+    // parent's own derivation. The stored `derivPath` is absolute (built from
+    // `mem.derivPath` + subtree branch choices); for a parent whose derivation
     // differs from `mem.derivPath` (a shared Mem reached from multiple
-    // derivation paths — genuine ambiguity), strip `mem`'s base and prepend
-    // the parent's path. For the parent that triggered this descent
-    // (path == mem.derivPath) this is a no-op. This preserves distinct
-    // derivation paths across memo sharing (issue #30).
-    const base = mem.derivPath;
-    const baseLen = base.length;
-    const relExt = baseLen === 0 ? derivPath : derivPath.slice(baseLen);
+    // derivations — genuine ambiguity), re-base onto the parent's. For the
+    // parent that triggered this descent the re-base returns the identity
+    // unchanged and allocates nothing. This preserves distinct derivations
+    // across memo sharing.
     for (const c of mem.parents) {
-      c.goUp(this, value, c.derivPath + relExt);
+      c.goUp(
+        this,
+        value,
+        DerivPath.rebase(mem.derivPath, derivPath, c.derivPath),
+      );
     }
   }
 
@@ -780,14 +930,14 @@ export class ZipperDriver {
     this.currentToken = T_EOF;
     // Bootstrap: a top-level Mem collects the result; a SeqCxt descends into
     // `start` on the first step(). The seed dummy value lands at index 0, so
-    // fn extracts index 1. The root derivation path is "" (extended per
-    // AltExp branch during the parse, issue #30).
-    const mTop = new Mem(P_BOTTOM, [new TopCxt()]);
+    // fn extracts index 1. The root derivation is the driver's interned root,
+    // extended per AltExp branch during the parse.
+    const root = this.derivRoot;
+    const mTop = new Mem(P_BOTTOM, [new TopCxt(root)], root);
     const mSeq = new Mem(P_BOTTOM, [
-      new SeqCxt(mTop, (vs) => vs[1]!, [], [start], ""),
-    ]);
-    mSeq.derivPath = "";
-    this.worklist = [{ mem: mSeq, value: undefined, derivPath: "" }];
+      new SeqCxt(mTop, (vs) => vs[1]!, [], [start], root),
+    ], root);
+    this.worklist = [{ mem: mSeq, value: undefined, derivPath: root }];
   }
 }
 

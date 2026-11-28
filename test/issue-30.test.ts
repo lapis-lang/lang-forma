@@ -1,26 +1,24 @@
 /**
- * Regression test for issue #30: exponential duplicate parse results (2ⁿ)
- * persist after the v4.0.1 fix for multi-argument variant construction with
- * a `@rule` `ws` getter.
+ * Multi-argument variant construction with a `@rule` `ws` getter must not
+ * produce exponential duplicate parse results (2ⁿ).
  *
- * The v4.0.1 fix (#28) eliminated duplicates from the *body's* `goDown`
- * re-entry, but the *`DelayedExp`'s own* `goDown` re-entry (the "base case")
- * still re-flowed an already-completed value when a `@rule` getter (e.g.
- * `ws`) was re-entered at the same position from multiple call sites. For
- * multi-argument variant construction via `sepBy`, this constant factor of 2
- * compounded across nesting levels → 2ⁿ duplicate (structurally-identical)
- * parse results.
+ * Bypassing the forced body's `goDown` memo (see `test/issue-28.test.ts`)
+ * eliminates duplicates from the *body's* re-entry, but the *`DelayedExp`'s
+ * own* `goDown` re-entry — the base case — still re-flows an already-completed
+ * value when a `@rule` getter (e.g. `ws`) is re-entered at the same position
+ * from multiple call sites. For multi-argument variant construction via
+ * `sepBy`, that constant factor of 2 compounds across nesting levels → 2ⁿ
+ * duplicate (structurally-identical) parse results.
  *
- * Fix (v4.0.2): thread a *derivation path* (the sequence of `AltExp` branch
- * choices from the root) through the engine. Values re-flowed within ONE
- * derivation share a path and are collapsed at the top; values from
- * genuinely different `AltExp` branches (real ambiguity) keep distinct
- * paths and are preserved. The `goDown` re-flow that powers left-recursion
- * growth is untouched — only the top-level forest dedups by derivation
- * path.
+ * The engine threads a *derivation path* (the sequence of `AltExp` branch
+ * choices from the root): values re-flowed within ONE derivation share a path
+ * and are collapsed at the top; values from genuinely different `AltExp`
+ * branches (real ambiguity) keep distinct paths and are preserved. The
+ * `goDown` re-flow that powers left-recursion growth is untouched — only the
+ * top-level forest dedups by derivation path.
  *
- * This test mirrors the issue's `Pair(Z(), Pair(Z(), ...))` reproduction
- * (depths 1–6, was 2ⁿ) and guards that genuine ambiguity is still preserved.
+ * These tests mirror the `Pair(Z(), Pair(Z(), ...))` shape (depths 1–6, was
+ * 2ⁿ) and guard that genuine ambiguity is still preserved.
  */
 
 import { assertEquals } from "@std/assert";
@@ -135,7 +133,7 @@ class VariantGrammar
 
 /* ── Tests ──────────────────────────────────────────────────────────── */
 
-Deno.test("Variant grammar — multi-arg construction no longer duplicates 2ⁿ (#30)", async (t) => {
+Deno.test("Variant grammar — multi-arg construction does not duplicate 2ⁿ", async (t) => {
   const g = new VariantGrammar();
 
   // The issue's reproduction: `Pair(Z(), Pair(Z(), ...))` at depth n
@@ -151,7 +149,7 @@ Deno.test("Variant grammar — multi-arg construction no longer duplicates 2ⁿ 
   }
 });
 
-Deno.test("Variant grammar — base case yields a single result (#30)", async (t) => {
+Deno.test("Variant grammar — base case yields a single result", async (t) => {
   const g = new VariantGrammar();
 
   // Zero-argument variants re-enter `ws` at the same position from multiple
@@ -164,10 +162,11 @@ Deno.test("Variant grammar — base case yields a single result (#30)", async (t
   });
 });
 
-Deno.test("Variant grammar — nested single-arg construction still unique (#30)", async (t) => {
+Deno.test("Variant grammar — nested single-arg construction still unique", async (t) => {
   const g = new VariantGrammar();
 
-  // The #28 nested-construction fix must remain intact under the #30 change.
+  // Nested-construction uniqueness must hold here too: the body-memo bypass
+  // and the derivation-path dedup are separate guards and both must apply.
   await t.step("2 levels: F(G(x))", () => {
     assertEquals([...g.parse("F(G(x))")], [{ variant: "F" }]);
   });
@@ -179,7 +178,7 @@ Deno.test("Variant grammar — nested single-arg construction still unique (#30)
   });
 });
 
-Deno.test("Variant grammar — multi-arg variants with whitespace parse uniquely (#30)", async (t) => {
+Deno.test("Variant grammar — multi-arg variants with whitespace parse uniquely", async (t) => {
   const g = new VariantGrammar();
 
   await t.step("F(x)", () => {
@@ -200,7 +199,7 @@ Deno.test("Variant grammar — multi-arg variants with whitespace parse uniquely
 
 /* ── Genuine ambiguity is preserved (regression guard for the fix) ──── */
 
-Deno.test("Ambiguity is preserved — distinct AltExp branches yield distinct results (#30 guard)", () => {
+Deno.test("Ambiguity is preserved — distinct AltExp branches yield distinct results", () => {
   // `chain(or(a, a), b)` is genuinely ambiguous: two `AltExp` branches each
   // produce `["a", "b"]`. The derivation-path dedup must NOT collapse these
   // (they have distinct derivation paths), so the parse forest keeps both.

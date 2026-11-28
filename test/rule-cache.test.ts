@@ -1,21 +1,20 @@
 /**
- * End-to-end regression test for issue #16: `@rule` parameterised methods
- * cache per `(instance, method, treeKey(args))`. When an argument is an
- * object with non-enumerable state (e.g. a private `Map`), the old
- * `JSON.stringify`-based `treeKey` serialised distinct instances
- * identically, so the cache returned stale results for different argument
- * values.
+ * End-to-end test for `@rule` parameterised-method caching: cache per
+ * `(instance, method, treeKey(args))`. When an argument is an object with
+ * non-enumerable state (e.g. a private `Map`), a `JSON.stringify`-based key
+ * would serialise distinct instances identically and the cache would return
+ * stale results for different argument values.
  *
- * This test mirrors the reproduction in issue #16: a grammar with a
- * parameterised `@rule` method taking an `Env`-like object with a private
- * `Map`. Two parses with different envs must yield different results.
+ * The grammar here has a parameterised `@rule` method taking an `Env`-like
+ * object with a private `Map`. Two parses with different envs must yield
+ * different results.
  */
 
 import { assert, assertEquals, assertNotEquals } from "@std/assert";
 import { epsilon, Grammar, literal, rule, seq } from "../src/index.ts";
 import type { Parser } from "../src/index.ts";
 
-/** Env-like class with a private Map — the exact pattern from issue #16. */
+/** Env-like class with a private Map — identity-sensitive state. */
 class Env {
   #bindings: Map<string, string>;
   constructor(entries?: Map<string, string>) {
@@ -59,7 +58,7 @@ class EnvGrammar extends Grammar<{ r: string }> {
   }
 }
 
-Deno.test("@rule cache — distinct envs with private Map do not collide (#16)", () => {
+Deno.test("@rule cache — distinct envs with private Map do not collide", () => {
   const g = new EnvGrammar();
 
   const env1 = new Env().extend("x", "hello");

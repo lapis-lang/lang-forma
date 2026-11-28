@@ -11,7 +11,7 @@
  * The generator is the structural foundation for:
  * - **Property-Based Testing** — generate random well-formed terms
  *   (see {@link ../property.ts} for the `forAll` runner).
- * - **Metatheory Verification** (#38) — synthesize well-typed terms for
+ * - **Metatheory Verification** — synthesize well-typed terms for
  *   Progress/Preservation counterexample search.
  * - **Unparsing** — generate then pretty-print (see {@link ../unparse.ts}).
  *
@@ -98,7 +98,7 @@ export type BranchStrategy =
    * Produces deterministic L-system expansion — the recursive branch is
    * preferred until the depth/recursion budget is exhausted, then the
    * terminal base case is used. This is the default, matching the L-system
-   * use case and the needs of metatheory verification (#38), which requires
+   * use case and the needs of metatheory verification, which requires
    * systematic enumeration of well-typed terms.
    */
   | "depth-first"

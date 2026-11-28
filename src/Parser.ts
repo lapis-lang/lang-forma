@@ -13,6 +13,67 @@ import {
 } from "./zipper.ts";
 
 /**
+ * One repetition cell of a cons list: the head value and the tail list.
+ * Never mutated after construction.
+ */
+interface RepCell<T> {
+  readonly head: T;
+  readonly tail: RepList<T>;
+}
+
+/** Cons list as produced by {@link repeatExp}; `null` is the empty list. */
+type RepList<T> = RepCell<T> | null;
+
+/**
+ * Build `A*` as a right-nested chain that accumulates a **cons list** instead
+ * of copying the accumulated suffix on every step.
+ *
+ * Each step is O(1) and the list is materialised into a flat `T[]` exactly once
+ * at the boundary. Copying the suffix at every repetition (`Σ(n - i)` = O(n²)
+ * element copies) would instead hold `n` intermediate arrays live, so memory
+ * would grow quadratically in the number of repetitions.
+ *
+ * Shared by {@link Parser.many}, `combinators.star`, and the lexeme helpers so
+ * every repetition has one cost model. `sym` labels the underlying `SeqExp`;
+ * it is not read by the engine but keeps grammar dumps and debugger
+ * inspections legible.
+ *
+ * @internal
+ */
+export function repeatExp<T>(inner: Exp, sym = "_rep"): Exp {
+  const rep: DelayedExp<RepList<T>> = new DelayedExp<RepList<T>>(() =>
+    new AltExp([
+      new EpsilonExp<RepList<T>>(null),
+      new SeqExp(
+        sym,
+        [inner, rep],
+        ([h, t]) => ({ head: h as T, tail: t as RepList<T> }),
+      ),
+    ])
+  );
+  return new RedExp<RepList<T>, T[]>(rep, (list) => {
+    const out: T[] = [];
+    for (let cell = list; cell !== null; cell = cell.tail) out.push(cell.head);
+    return out;
+  });
+}
+
+/**
+ * `A*` producing a joined `string`, for character repetitions.
+ *
+ * Materialises the cons list once and joins it. `Array.prototype.join` is used
+ * deliberately: repeated `+=` into a growing string is measurably slower in V8
+ * than building an array and joining it once.
+ *
+ * @internal
+ */
+export function repeatString(inner: Exp): Parser<string> {
+  return new Parser<string[]>(repeatExp<string>(inner, "_rep_str")).map((cs) =>
+    cs.join("")
+  );
+}
+
+/**
  * The user-facing combinator type. Constructed by `Grammar` combinators and
  * the `@rule` decorator; users rarely call `new Parser(...)` directly.
  */
@@ -92,20 +153,8 @@ export class Parser<T> {
 
   /** A* — Kleene star; parse trees are arrays `T[]`. */
   many(): Parser<T[]> {
-    const inner = this._exp;
-    const repExp: DelayedExp<T[]> = new DelayedExp<T[]>(() =>
-      new AltExp([
-        new EpsilonExp<T[]>([]),
-        new SeqExp(
-          "_rep",
-          [inner, repExp],
-          ([h, t]) => [h as T, ...(t as T[])],
-        ),
-      ])
-    );
-    return new Parser<T[]>(repExp);
+    return new Parser<T[]>(repeatExp<T>(this._exp));
   }
-
   /** A? — optional; parse trees are `T | undefined`. */
   opt(): Parser<T | undefined> {
     return this.or(new Parser<undefined>(new EpsilonExp<undefined>(undefined)));

@@ -19,13 +19,13 @@
  * {@link collectRules} returns an empty array for them. Grammars that do
  * unlock:
  *
- * - **Type-directed generation** (#35): read a rule's conclusion to know
+ * - **Type-directed generation**: read a rule's conclusion to know
  *   what type a production yields; read its premises to know what sub-terms
  *   to generate and at which types — *before* synthesizing any sub-values.
- * - **Static metatheory analysis** (#38): enumerate rules, partition into
+ * - **Static metatheory analysis**: enumerate rules, partition into
  *   value-rules and step-rules, check exhaustiveness (Progress) and type
  *   preservation (Preservation) over the rule set.
- * - **Proof export** (#38): emit `Inductive HasType` / `Inductive Step`
+ * - **Proof export**: emit `Inductive HasType` / `Inductive Step`
  *   directly from the {@link InferenceRule[]} without re-parsing string
  *   formulas.
  *

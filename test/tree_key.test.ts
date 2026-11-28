@@ -1,11 +1,11 @@
 /**
- * Unit tests for `treeKey` keying strategy (issue #16).
+ * Unit tests for the `treeKey` keying strategy.
  *
  * Covers:
  * - Primitives: content-based equality.
  * - Arrays: structural, element-wise.
  * - Plain objects: structural over enumerable own properties.
- * - Class instances / Map / Set / Date: identity-based (the #16 fix).
+ * - Class instances / Map / Set / Date: identity-based.
  * - Identity stability across calls.
  * - Cycles in plain objects / arrays do not throw.
  */
@@ -80,9 +80,9 @@ Deno.test("treeKey — plain object with nested array", () => {
   );
 });
 
-/* ─── Class instances (the issue #16 fix) ────────────────────────────── */
+/* ─── Class instances ────────────────────────────────────────────────── */
 
-/** Env-like class with a private Map — the exact pattern from issue #16. */
+/** Env-like class with a private Map — identity-sensitive state. */
 class Env {
   #bindings: Map<string, string>;
   constructor(entries?: Map<string, string>) {
@@ -98,10 +98,10 @@ class Env {
   }
 }
 
-Deno.test("treeKey — class instances with private Map are distinguished (#16)", () => {
+Deno.test("treeKey — class instances with private Map are distinguished", () => {
   const env1 = new Env().extend("x", "hello");
   const env2 = new Env().extend("x", "world");
-  // Under the old JSON.stringify scheme both serialise to "{}" and collide.
+  // A content-based key would serialise both to "{}" and collide.
   assertNotEquals(treeKey(env1), treeKey(env2));
 });
 
@@ -111,9 +111,9 @@ Deno.test("treeKey — same instance reference is stable across calls", () => {
 });
 
 Deno.test("treeKey — two structurally-equal class instances differ by identity", () => {
-  // Documents the new semantics: identity keying for class instances means
-  // structurally-equal but distinct instances get different keys. This is
-  // intentional and correct for context-threading (see issue #16).
+  // Identity keying for class instances means structurally-equal but distinct
+  // instances get different keys. This is intentional and correct for
+  // context-threading.
   const a = new Env();
   const b = new Env();
   assertNotEquals(treeKey(a), treeKey(b));

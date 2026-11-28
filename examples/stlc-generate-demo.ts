@@ -73,5 +73,5 @@ console.log(
   "a term of type σ → τ, the generator reads T-Abs's conclusion to select",
 );
 console.log(
-  "it as a candidate rule — the foundation for #38's metatheory verification.",
+  "it as a candidate rule — the foundation for metatheory verification.",
 );

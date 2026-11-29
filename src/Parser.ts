@@ -3,11 +3,11 @@
 import {
   AltExp,
   ChainExp,
-  DelayedExp,
   EmptyExp,
   EpsilonExp,
   type Exp,
   RedExp,
+  RepExp,
   SeqExp,
   type Span,
 } from "./zipper.ts";
@@ -38,18 +38,25 @@ type RepList<T> = RepCell<T> | null;
  * it is not read by the engine but keeps grammar dumps and debugger
  * inspections legible.
  *
+ * The returned node is a {@link RepExp}, which remembers `inner` so the driver
+ * can reject a repetition over a nullable element before parsing. Repeating an
+ * element that matches the empty string has no finite parse forest — see
+ * {@link NullableRepetitionError}.
+ *
  * @internal
  */
 export function repeatExp<T>(inner: Exp, sym = "_rep"): Exp {
-  const rep: DelayedExp<RepList<T>> = new DelayedExp<RepList<T>>(() =>
-    new AltExp([
-      new EpsilonExp<RepList<T>>(null),
-      new SeqExp(
-        sym,
-        [inner, rep],
-        ([h, t]) => ({ head: h as T, tail: t as RepList<T> }),
-      ),
-    ])
+  const rep: RepExp = new RepExp(
+    () =>
+      new AltExp([
+        new EpsilonExp<RepList<T>>(null),
+        new SeqExp(
+          sym,
+          [inner, rep],
+          ([h, t]) => ({ head: h as T, tail: t as RepList<T> }),
+        ),
+      ]),
+    inner,
   );
   return new RedExp<RepList<T>, T[]>(rep, (list) => {
     const out: T[] = [];
@@ -151,11 +158,24 @@ export class Parser<T> {
     return this.chain(fn).map(([, w]) => w);
   }
 
-  /** A* — Kleene star; parse trees are arrays `T[]`. */
+  /**
+   * A* — Kleene star; parse trees are arrays `T[]`.
+   *
+   * The element must consume input. Repeating a parser that can match the
+   * empty string (`.opt()`, `epsilon()`, `ws()`) has no finite parse forest,
+   * so the engine rejects the grammar with {@link NullableRepetitionError}.
+   * Note `p.opt().many()` is redundant — it accepts exactly the language of
+   * `p.many()`.
+   */
   many(): Parser<T[]> {
     return new Parser<T[]>(repeatExp<T>(this._exp));
   }
-  /** A? — optional; parse trees are `T | undefined`. */
+  /**
+   * A? — optional; parse trees are `T | undefined`.
+   *
+   * The result is nullable, so it cannot be the element of a repetition; see
+   * {@link Parser.many}.
+   */
   opt(): Parser<T | undefined> {
     return this.or(new Parser<undefined>(new EpsilonExp<undefined>(undefined)));
   }

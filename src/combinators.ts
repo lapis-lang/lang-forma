@@ -155,12 +155,24 @@ export function sseq<Ts extends readonly unknown[]>(
 
 /* ─── Repetition & utility combinators ───────────────────────────────── */
 
-/** One-or-more repetition (`A+`). Parse trees are arrays `T[]`. */
+/**
+ * One-or-more repetition (`A+`). Parse trees are arrays `T[]`.
+ *
+ * The element must consume input: repeating a nullable parser has no finite
+ * parse forest and is rejected with {@link NullableRepetitionError}.
+ */
 export function plus<T>(p: Parser<T>): Parser<T[]> {
   return seq(p, p.many()).map(([h, t]) => [h, ...t]);
 }
 
-/** Zero-or-more separated list. Separators are not included in the result. `sepBy(digit, char(","))` ⇒ `["1","2","3"]`. */
+/**
+ * Zero-or-more separated list. Separators are not included in the result.
+ * `sepBy(digit, char(","))` ⇒ `["1","2","3"]`.
+ *
+ * Desugars to `p (sep p)*`, so the repeated element is `seq(sep, p)`: the list
+ * has no finite parse forest only when **both** `p` and `sep` are nullable.
+ * See {@link NullableRepetitionError}.
+ */
 export function sepBy<T>(p: Parser<T>, sep: Parser<unknown>): Parser<T[]> {
   return or(
     seq(p, star(seq(sep, p).map(([, x]) => x))).map(([h, t]) => [h, ...t]),
@@ -191,6 +203,10 @@ export const sepByStar = sepBy;
  * (`[]` and `undefined`) — a genuine semantic ambiguity, not a cosmetic
  * duplicate. Prefer `sepByPlus(p, sep).opt()` when you need "optionally a
  * list", or plain `sepBy(p, sep)` when zero elements should yield `[]`.
+ *
+ * The repeated element is `seq(sep, p)`, so the list has no finite parse
+ * forest only when both operands are nullable. See
+ * {@link NullableRepetitionError}.
  */
 export function sepByPlus<T>(p: Parser<T>, sep: Parser<unknown>): Parser<T[]> {
   return seq(p, star(seq(sep, p).map(([, x]) => x))).map(([h, t]) => [h, ...t]);
@@ -204,6 +220,9 @@ export function sepByPlus<T>(p: Parser<T>, sep: Parser<unknown>): Parser<T[]> {
  *
  * `p.many()` remains the canonical method form; `star` is a non-breaking
  * alias for grammars that prefer the regex-style vocabulary.
+ *
+ * The element must consume input: repeating a nullable parser has no finite
+ * parse forest and is rejected with {@link NullableRepetitionError}.
  */
 export function star<T>(p: Parser<T>): Parser<T[]> {
   return new Parser<T[]>(repeatExp<T>(p._exp));

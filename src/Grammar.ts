@@ -97,6 +97,12 @@ export abstract class Grammar<S extends GrammarShape = GrammarShape> {
     let hit = inner.get(argKey);
     if (!hit) {
       const delayed = new DelayedExp(() => build()._exp);
+      // A parameterised production is context-sensitive: the body depends on
+      // `args`, and a self-recursive call such as `block(depth + 2)` creates a
+      // fresh instantiation per argument. The family reachable from any one
+      // node is unbounded, so static analyses (nullability) must treat the
+      // node as opaque instead of forcing it.
+      delayed.contextSensitive = true;
       // Attach the production name (from the @rule method's bound target) as
       // the Exp productionLabel, so the derivation sink can label
       // DerivationNodes.

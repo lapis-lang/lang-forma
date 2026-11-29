@@ -713,8 +713,8 @@ Import from `@lapis-lang/lang-forma` and use without `this.`:
 | `chain(first, fn)`    | L-attributed bind — emits the pair `[T, U]` (not a monadic bind's `Parser<U>`). Discard the first with `.map(([, w]) => w)`. |
 | `bind(first, fn)`     | L-attributed bind, result-only — yields `Parser<U>`. Like `chain` but skips the pair; use when the first value is available via closure capture. |
 | `sseq(ws, ...parsers)`| Sigspace sequence — auto-inserts `ws` (non-capturing) between terms. |
-| `plus(p)`             | One-or-more repetition (`A+`).             |
-| `star(p)`             | Zero-or-more repetition (`A*`); alias of `p.many()`. |
+| `plus(p)`             | One-or-more repetition (`A+`). The element must consume input — see [Repetition and nullable elements](#repetition-and-nullable-elements). |
+| `star(p)`             | Zero-or-more repetition (`A*`); alias of `p.many()`. Same nullability rule. |
 | `sepBy(p, sep)`        | Zero-or-more separated list.               |
 | `sepByStar(p, sep)`    | Alias of `sepBy` (the `*` form).           |
 | `sepByPlus(p, sep)`    | One-or-more separated list (non-nullable; use `.opt()` for "optionally a list"). |
@@ -722,6 +722,64 @@ Import from `@lapis-lang/lang-forma` and use without `this.`:
 | `trim(p, ws)`         | Wrap `p` with `ws` on both sides.          |
 | `keyword(word, reserved?)` | Literal with reserved-word guard.     |
 | `parserOf(exp)`       | Wrap a raw `Exp` as a `Parser<T>`. |
+
+### Repetition and nullable elements
+
+A repetition (`many()`, `star`, `plus`, `sepBy`, `sepByPlus`, and the lexeme
+helpers) requires its element to consume input. Repeating a parser that can
+match the empty string has **no finite parse forest**: the empty iteration
+consumes nothing, so every extra iteration produces another parse tree over the
+same span, forever.
+
+This is handled in two layers:
+
+1. **The engine terminates a zero-width iteration itself.** The loop is
+   `ε | (A A*)`. When an iteration reaches a position the repetition has
+   already produced a value at, it is dropped — an iteration that consumes
+   nothing adds nothing to the language. This keeps the parse finite even when
+   the repeated element is built dynamically (inside a `chain`/`bind` callback)
+   or lives inside a parameterised `@rule`, where it cannot be inspected ahead
+   of time.
+2. **A statically nullable repetition is rejected up front** with
+   `NullableRepetitionError` naming the enclosing production. It is almost
+   always a mistake — `p.opt().many()` accepts exactly the language of
+   `p.many()`, so the repetition is redundant — and rejecting it is clearer
+   than silently returning the empty match.
+
+The reject rule applies to the *repeated element as a whole*, which is not
+always the parser you passed in:
+
+| Grammar                              | Repeated element | Result |
+| ------------------------------------ | ---------------- | ------ |
+| `p.opt().many()`                     | `p?`             | rejected — `p?` is nullable |
+| `epsilon(v).many()`                  | `ε`              | rejected |
+| `star(ws())`                         | `ws()`           | rejected — whitespace can be empty |
+| `p.many()`, `star(p)`                | `p`              | fine while `p` consumes input |
+| `sepBy(p, sep)`                      | `seq(sep, p)`    | rejected only if **both** are nullable |
+| `sepBy(p.opt(), char(","))`          | `seq(",", p?)`   | fine — the separator is required |
+
+`p.opt().many()` is the most common way to hit this, and it is redundant: it
+accepts exactly the language of `p.many()`. Prefer `p.many()`.
+
+Repetitions constructed at parse time are not visible to the static check — a
+repetition inside a `chain`/`bind` callback, or inside a parameterised `@rule`
+such as `block(depth)`. Those are handled by the engine's termination rule (1)
+and produce a finite parse rather than an error.
+
+### Bounding the parse forest
+
+The engine keeps every parse tree, so an exponentially ambiguous grammar has an
+exponentially large forest. `ZipperDriver.maxValuesPerPosition` caps how many
+values one memo may hold at one position (default `1024`); exceeding it raises
+`ParseDivergenceError`. This is a resource bound, not a correctness rule — a
+grammar that stays under it is unaffected. Set it to `Infinity` to disable the
+bound when deliberately enumerating an unusually large but finite ambiguity.
+
+Both errors are exported:
+
+```ts
+import { NullableRepetitionError, ParseDivergenceError } from '@lapis-lang/lang-forma';
+```
 
 ### `Grammar<S>` — abstract base
 

@@ -115,6 +115,213 @@ export class DerivPath {
   }
 }
 
+/* ─── Grammar validity ───────────────────────────────────────────────── */
+
+/**
+ * Thrown when a repetition (`many`/`star`/`plus`/`sepBy`/…) is applied to an
+ * element that can match the empty string.
+ *
+ * Such a repetition has no finite parse forest: every additional iteration
+ * consumes nothing and yields another tree over the same span, so the engine
+ * would keep completing the repetition memo at a fixed position forever. The
+ * engine rejects the grammar up front instead of looping.
+ *
+ * The offending element is a syntactic property of the `Exp` graph, so this is
+ * detected once per parse by {@link assertNoNullableRepetition}, not per
+ * completion.
+ */
+export class NullableRepetitionError extends Error {
+  /**
+   * @param production The nearest enclosing `@rule` production name, when the
+   *   repetition is reachable from a labelled production.
+   */
+  constructor(readonly production: string | undefined) {
+    super(
+      `repetition of a nullable parser${
+        production === undefined ? "" : ` in production '${production}'`
+      }: the repeated element can match the empty string, so the repetition ` +
+        `has infinitely many parses over the same span. Remove the repetition ` +
+        `or make the element consume input — note that repeating an optional ` +
+        `(p.opt().many()) accepts exactly the language of p.many().`,
+    );
+    this.name = "NullableRepetitionError";
+  }
+}
+
+/**
+ * Thrown when a single memo exceeds the driver's per-position ambiguity limit
+ * ({@link ZipperDriver.maxValuesPerPosition}).
+ *
+ * The engine keeps every parse tree, so a grammar whose ambiguity grows without
+ * bound has no finite forest and would exhaust memory. Reaching the limit means
+ * the forest at one position is too large to be useful. This is not specific to
+ * repetition: it can also indicate a genuine combinatorial explosion from many
+ * overlapping alternatives.
+ */
+export class ParseDivergenceError extends Error {
+  constructor(
+    readonly values: number,
+    readonly limit: number,
+    readonly production: string | undefined,
+  ) {
+    super(
+      `parse produced ${values} values at one position${
+        production === undefined ? "" : ` in production '${production}'`
+      } (limit ${limit}). The parse forest is growing without bound, which ` +
+        `normally means the grammar is exponentially ambiguous at this point. ` +
+        `Raise maxValuesPerPosition to keep exploring, or restrict the grammar.`,
+    );
+    this.name = "ParseDivergenceError";
+  }
+}
+
+/**
+ * The immediate `Exp` children of `node` in the grammar graph — the edges a
+ * nullability walk must follow.
+ *
+ * A `DelayedExp` is transparent: its body is walked in its place, so a
+ * repetition reachable only through a `@rule` is still found. A
+ * {@link Exp.contextSensitive} `DelayedExp` is opaque: forcing it would
+ * instantiate the next member of an unbounded family of parameterised rules
+ * (e.g. `block(depth)` → `block(depth + 2)` → …), so it is treated as an
+ * unanalysed non-terminal — neither nullable nor a source of edges.
+ */
+function childExps(node: Exp): readonly Exp[] {
+  if (node instanceof RepExp) return [node.element];
+  if (node instanceof DelayedExp) {
+    return node.contextSensitive ? [] : [node.force()];
+  }
+  if (node instanceof SeqExp || node instanceof AltExp) return node.children;
+  if (node instanceof RedExp) return [node.inner];
+  if (node instanceof ChainExp) return [node.first];
+  return [];
+}
+
+/**
+ * Walk the `Exp` graph reachable from `root`, forcing lazy nodes.
+ *
+ * Returns the nodes in discovery order plus a child-to-parents index, which
+ * together answer both questions the validity check asks: "which nodes can
+ * derive ε?" (needs the node set) and "which production encloses this
+ * repetition?" (needs the reverse edges).
+ */
+function collectGraph(
+  root: Exp,
+): { nodes: Exp[]; parents: Map<Exp, Exp[]> } {
+  const parents = new Map<Exp, Exp[]>();
+  const seen = new Set<Exp>();
+  const nodes: Exp[] = [];
+  const stack: Exp[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    nodes.push(node);
+    for (const child of childExps(node)) {
+      const siblings = parents.get(child);
+      if (siblings === undefined) parents.set(child, [node]);
+      else siblings.push(node);
+      stack.push(child);
+    }
+  }
+  return { nodes, parents };
+}
+
+/**
+ * Compute nullability as a **worklist** fixpoint over the `Exp` graph, in
+ * O(nodes + edges).
+ *
+ * A node is nullable when it can match the empty string:
+ * - `EpsilonExp` and `RepExp` (A* always accepts ε) are nullable up front;
+ * - `SeqExp` becomes nullable once every child is; `AltExp` once any child is;
+ * - `RedExp` and `DelayedExp` as soon as their child is;
+ * - terminals, `EmptyExp` and `ChainExp` never are. `ChainExp`'s second half is
+ *   built from the first half's value at parse time, so it cannot be analysed
+ *   statically and is treated conservatively as non-nullable.
+ *
+ * When a node becomes nullable it is pushed back onto the worklist, re-checking
+ * its parents; each node is therefore re-evaluated only when one of its
+ * children changes, giving linear work in practice. A naive "scan every node
+ * until nothing changes" loop is O(nodes × depth) and is measurably slow on
+ * deeply nested grammars.
+ */
+function nullableOf(
+  nodes: readonly Exp[],
+  parents: Map<Exp, Exp[]>,
+): Set<Exp> {
+  const nullable = new Set<Exp>();
+  const queue: Exp[] = [];
+  for (const node of nodes) {
+    const base = node instanceof EpsilonExp || node instanceof RepExp;
+    if (!base) continue;
+    nullable.add(node);
+    queue.push(node);
+  }
+  while (queue.length > 0) {
+    const node = queue.pop()!;
+    for (const parent of parents.get(node) ?? []) {
+      if (nullable.has(parent) || !isNullableStep(parent, nullable)) continue;
+      nullable.add(parent);
+      queue.push(parent);
+    }
+  }
+  return nullable;
+}
+
+/** One fixpoint evaluation step for {@link nullableOf}. */
+function isNullableStep(node: Exp, nullable: Set<Exp>): boolean {
+  if (node instanceof EpsilonExp || node instanceof RepExp) return true;
+  if (node instanceof DelayedExp) {
+    return !node.contextSensitive && nullable.has(node.force());
+  }
+  if (node instanceof RedExp) return nullable.has(node.inner);
+  if (node instanceof SeqExp) {
+    return node.children.every((c) => nullable.has(c));
+  }
+  if (node instanceof AltExp) return node.children.some((c) => nullable.has(c));
+  return false;
+}
+
+/** Nearest `productionLabel` reachable upward from `node`, if any. */
+function enclosingProduction(
+  node: Exp,
+  parents: Map<Exp, Exp[]>,
+): string | undefined {
+  const seen = new Set<Exp>();
+  const queue: Exp[] = [node];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    if (current.productionLabel !== undefined) return current.productionLabel;
+    for (const parent of parents.get(current) ?? []) queue.push(parent);
+  }
+  return undefined;
+}
+
+/**
+ * Reject a grammar in which any repetition is applied to a nullable element.
+ *
+ * Runs once per parse, before the driver consumes a token, so a malformed
+ * grammar fails immediately with {@link NullableRepetitionError} instead of
+ * growing the repetition memo without bound.
+ *
+ * Repetitions built dynamically inside a `chain`/`bind` callback are not
+ * reachable statically. Those are safe regardless: an iteration that consumes
+ * nothing is dropped by the engine itself (see `RepExp`), so a dynamically
+ * built nullable repetition still terminates.
+ *
+ * @internal
+ */
+export function assertNoNullableRepetition(root: Exp): void {
+  const { nodes, parents } = collectGraph(root);
+  const nullable = nullableOf(nodes, parents);
+  for (const node of nodes) {
+    if (!(node instanceof RepExp) || !nullable.has(node.element)) continue;
+    throw new NullableRepetitionError(enclosingProduction(node, parents));
+  }
+}
+
 /* ─── Mem ────────────────────────────────────────────────────────────── */
 
 /** Per-(node, position) memo. Mutable — threads parent contexts and accumulated values. `endPos === P_BOTTOM` means not yet completed. */
@@ -131,6 +338,11 @@ export class Mem {
    * {@link ZipperDriver.completeAt}; re-flowed with the stored path.
    */
   valuePaths: DerivPath[] = [];
+  /**
+   * Number of values the memo holds at its current `endPos`. Compared against
+   * {@link ZipperDriver.maxValuesPerPosition} to bound the forest size.
+   */
+  valuesAtPos = 0;
   /**
    * Base derivation inherited from the parent `Cxt` at `goDown` time.
    * `AltExp.descend` extends this per branch; other `descend` impls pass it
@@ -160,6 +372,16 @@ export abstract class Exp {
    * `undefined`. Used by the derivation sink to label `DerivationNode`s.
    */
   productionLabel: string | undefined = undefined;
+
+  /**
+   * Marks a production whose body depends on parse-time arguments (a
+   * parameterised, context-sensitive `@rule`). Each distinct argument set gets
+   * its own `DelayedExp`, so the family of instantiations reachable from one
+   * node is unbounded — `block(depth)` calls `block(depth + 2)`, and so on.
+   * Static analyses must treat such a node as an opaque non-terminal rather
+   * than forcing it.
+   */
+  contextSensitive = false;
 
   /**
    * Descend into this Exp under context `parent`. Threads `parent` into
@@ -359,6 +581,33 @@ export class DelayedExp<T = unknown> extends Exp {
     // and collapse, while values from genuinely different AltExp branches
     // (real ambiguity) keep distinct paths and are preserved.
     this.force().descend(driver, m);
+  }
+}
+
+/**
+ * Repetition `A*` — a marker around the lazy alternation that implements the
+ * repetition.
+ *
+ * Beyond descending like a {@link DelayedExp}, the marker does two jobs:
+ * - it carries the repeated {@link element}, so the grammar can be validated
+ *   before parsing (see {@link assertNoNullableRepetition});
+ * - it identifies the memo as a repetition in {@link ZipperDriver}, which stops
+ *   a zero-width iteration from feeding itself (see `ZipperDriver._deliver`).
+ *   That is what makes a repetition whose element is only known at parse time
+ *   — built in a `chain` callback, or inside a parameterised `@rule` — terminate
+ *   instead of looping.
+ */
+export class RepExp extends DelayedExp {
+  constructor(
+    thunk: () => Exp,
+    /**
+     * The element being repeated — one iteration of the loop. Held so the
+     * nullability check can inspect it without having to recognise the
+     * `ε | (A A*)` shape the loop is desugared to.
+     */
+    readonly element: Exp,
+  ) {
+    super(thunk);
   }
 }
 
@@ -607,6 +856,19 @@ export class ZipperDriver {
   /** When true, only track whether a value was produced (not all values). */
   recognizeOnly = false;
   /**
+   * Maximum number of values a single memo may hold at one position.
+   *
+   * The engine keeps every parse tree, so an exponentially ambiguous grammar
+   * has an exponentially large forest. This bound converts an unbounded or
+   * intractable explosion into a {@link ParseDivergenceError} instead of
+   * exhausting memory. It is not a correctness limit: a grammar that stays
+   * under it is unaffected.
+   *
+   * Set to `Infinity` to disable the bound (e.g. when deliberately enumerating
+   * an unusually large but finite ambiguity).
+   */
+  maxValuesPerPosition = 1024;
+  /**
    * Optional derivation sink: when set, `completeAt` records a
    * `{ label, span, value }` record for each `@rule` production completion
    * (those whose owning `Exp` has a `productionLabel`). `undefined` by
@@ -709,7 +971,32 @@ export class ZipperDriver {
    */
   private _deliver(mem: Mem, value: unknown, derivPath: DerivPath): void {
     if (this.recognizeOnly && mem.endPos === this.pos) return; // already completed
-    mem.endPos = this.pos;
+    const advanced = mem.endPos !== this.pos;
+    // A repetition that completes at its own start position matched zero input
+    // — that is the single empty iteration. The loop `ε | (A A*)` re-enters
+    // itself at that position whenever `A` can match ε, and accepting a second
+    // value there would wrap the empty match in another cell forever. One value
+    // is the whole story for a zero-width repetition; values at *later*
+    // positions come from iterations that consumed input and are all kept, so
+    // genuine ambiguity inside a repetition is preserved.
+    if (
+      !advanced && this.pos === mem.startPos && mem.exp instanceof RepExp
+    ) {
+      return;
+    }
+    if (advanced) {
+      // A new position: this memo has not been completed here before, so the
+      // value count restarts from zero.
+      mem.endPos = this.pos;
+      mem.valuesAtPos = 0;
+    }
+    if (++mem.valuesAtPos > this.maxValuesPerPosition) {
+      throw new ParseDivergenceError(
+        mem.valuesAtPos,
+        this.maxValuesPerPosition,
+        mem.exp?.productionLabel,
+      );
+    }
     mem.values.push(value);
     mem.valuePaths.push(derivPath);
     // Derivation capture: record a DerivationRecord for @rule productions.
@@ -914,6 +1201,11 @@ export class ZipperDriver {
   }
 
   private _init(start: Exp, keepMemoMap = false): void {
+    // Reject an ill-formed grammar before consuming a single token: a
+    // repetition over a nullable element has no finite forest, so parsing it
+    // would never terminate. Failing here makes the problem immediate and
+    // names the production, rather than exhausting the heap mid-parse.
+    assertNoNullableRepetition(start);
     this.topValues = [];
     // Reset to full-forest mode so a reused driver doesn't leak the
     // recognize() suppression flag into a later parse().

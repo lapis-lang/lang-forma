@@ -11,7 +11,11 @@ export {
 } from "./Grammar.ts";
 export { Parser, parserOf } from "./Parser.ts";
 export type { AttributionKind, Checkpoint } from "./Parser.ts";
-export { ZipperDriver } from "./zipper.ts";
+export {
+  NullableRepetitionError,
+  ParseDivergenceError,
+  ZipperDriver,
+} from "./zipper.ts";
 export type { Pos, Span, Tok } from "./zipper.ts";
 
 export {
